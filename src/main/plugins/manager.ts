@@ -563,7 +563,12 @@ function toSerializable(rec: PluginRecord) {
 }
 
 export function registerPluginIpc(): void {
-  ipcMain.handle('plugins:list', () => records.map(toSerializable))
+  // 每次列举先重扫磁盘：开发期改 plugin.json / 新增插件目录后「重载全部」能直接生效
+  // （否则列表永远停留在启动时的缓存，违背开发文档"重启或重载全部即可加载"的承诺）
+  ipcMain.handle('plugins:list', () => {
+    rescan()
+    return records.map(toSerializable)
+  })
 
   ipcMain.handle('plugins:set-enabled', (_e, id: string, enabled: boolean) => {
     const rec = getRecord(id)
