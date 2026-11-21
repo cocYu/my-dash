@@ -441,6 +441,8 @@ const api = {
     copyPng: (bytes: Uint8Array): Promise<void> => ipcRenderer.invoke('capture:copy-png', bytes),
     /** 遮罩页取冻屏画面（仅遮罩窗自身可取） */
     getOverlayImage: (): Promise<string | null> => ipcRenderer.invoke('capture:get-overlay-image'),
+    /** 遮罩页重抓冻屏（F5 刷新，选区保持；仅遮罩窗自身可调） */
+    refreshOverlay: (): Promise<string | null> => ipcRenderer.invoke('capture:refresh-overlay'),
     /** 遮罩页完成最终动作（就地标注/OCR/贴图等）：携带结果关闭遮罩并按截图前可见性还原主窗 */
     finishRegion: (payload: { dataUrl: string; kind?: 'region' | 'longshot'; ocrText?: string }): Promise<void> =>
       ipcRenderer.invoke('capture:finish-region', payload),

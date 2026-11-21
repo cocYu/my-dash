@@ -372,6 +372,13 @@ export function registerCaptureIpc(getter: () => BrowserWindow | null): void {
     return overlayImage
   })
 
+  // 遮罩页请求重抓冻屏（F5 刷新）：画面变化后重新快照，选区保持
+  ipcMain.handle('capture:refresh-overlay', async (e): Promise<string | null> => {
+    if (!overlayWindow || overlayWindow.isDestroyed() || overlayWindow.webContents !== e.sender) return null
+    overlayImage = await snapshotSessionScreen()
+    return overlayImage
+  })
+
   // 遮罩页完成最终动作（就地标注/OCR/保存/贴图后）：关遮罩、按截图前可见性还原主窗、推回主窗记历史
   ipcMain.handle(
     'capture:finish-region',
