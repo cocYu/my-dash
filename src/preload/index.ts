@@ -1,4 +1,10 @@
-import type { CaptureAppearance } from '../types/capture'
+import type {
+  CaptureAppearance,
+  CaptureDetectResult,
+  CapturePoint,
+  LongshotKey
+} from '../types/capture'
+export type { CaptureDetectResult, CapturePoint, CaptureRect, LongshotKey } from '../types/capture'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type {
   AiAgent,
@@ -161,13 +167,32 @@ export interface PluginFileMeta {
   mtime: string
 }
 
-/** 贴图悬浮窗展示参数 */
+/** 贴图页自定义数据（kind / text / files 等）；由插件解释，主进程原样保存 */
+export interface PinMeta {
+  [key: string]: unknown
+}
+
+/** 贴图悬浮窗创建参数：图片贴图给 dataUrl；文字/颜色/文件贴图给 meta */
 export interface PinShowPayload {
   pluginId: string
   page: string
-  dataUrl: string
-  width: number
-  height: number
+  dataUrl?: string | null
+  width?: number
+  height?: number
+  meta?: PinMeta | null
+  /** 初始位置（屏幕 DIP）；缺省在光标所在显示器居中 */
+  x?: number
+  y?: number
+}
+
+/** 插件可注册的全局动作：区域截图 / 贴出剪贴板 / 恢复上次关闭的贴图 / 关闭全部贴图 */
+export type ShortcutAction = 'capture-region' | 'pin-clipboard' | 'restore-pin' | 'close-all-pins'
+
+export interface ShortcutEntry {
+  pluginId: string
+  action: ShortcutAction
+  /** Electron accelerator；空串 = 只有托盘入口，不占按键 */
+  accelerator: string
 }
 
 /** 区域截图 / 长截图结果（推送至主窗渲染层记历史，kind 区分来源） */
@@ -454,7 +479,7 @@ const api = {
       ipcRenderer.on('capture:region-result', listener)
       return () => ipcRenderer.removeListener('capture:region-result', listener)
     },
-    /** 长截图：遮罩页交棒选区与首帧，主进程转场到浮动控制条窗 */
+    /** 长截图：遮罩页交棒选区与首帧，主进程转场到浮动控制条窗；hotkeys=false 时不占用全局按键 */
     startLongshot: (payload: {
       pluginId: string
       barPage?: string
@@ -462,6 +487,7 @@ const api = {
       appearance?: CaptureAppearance
       pixelRect?: { x: number; y: number; w: number; h: number } | null
       firstFrame: string
+      hotkeys?: boolean
     }): Promise<{ ok: boolean }> => ipcRenderer.invoke('capture:start-longshot', payload),
     /** 控制条页取初始选区与首帧（仅控制条窗自身可取） */
     getLongshotInit: (): Promise<{
@@ -471,52 +497,104 @@ const api = {
       firstFrame: string
       dpr: number
     } | null> => ipcRenderer.invoke('capture:get-longshot-init'),
-    /** 控制条页逐帧整屏快照（自行按选区裁剪；控制条窗内容保护不进画面） */
-    longshotFrame: (): Promise<{ dataUrl: string; dpr: number } | null> =>
+    /** 控制条页逐帧整屏快照（自行按选区裁剪；控制条窗内容保护不进画面）；cursor 为当前光标（控制条坐标） */
+    longshotFrame: (): Promise<{ dataUrl: string; dpr: number; cursor: CapturePoint } | null> =>
       ipcRenderer.invoke('capture:longshot-frame'),
     /** 自动翻页：向前置目标应用发翻页键（macOS osascript，需辅助功能权限） */
     sendKey: (key: 'down' | 'pagedown' | 'space'): Promise<{ ok: boolean; message?: string }> =>
       ipcRenderer.invoke('capture:send-key', { key }),
+    /** Windows 自动滚动：向光标下的窗口发滚轮事件（delta 为格数，负数向下/向左） */
+    sendWheel: (payload: { delta: number; horizontal?: boolean }): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke('capture:send-wheel', payload),
+    /** 长截图期间的全局按键（A/J/K/L/E/Esc 等）由主进程转发给控制条页；返回取消订阅函数 */
+    onLongshotKey: (cb: (action: LongshotKey) => void): (() => void) => {
+      const listener = (_e: unknown, action: LongshotKey): void => cb(action)
+      ipcRenderer.on('capture:longshot-key', listener)
+      return () => ipcRenderer.removeListener('capture:longshot-key', listener)
+    },
     /** 长截图拼接完成：关闭控制条并推送结果 */
     editLongshot: (dataUrl: string): Promise<void> => ipcRenderer.invoke('capture:finish-longshot', { dataUrl, edit: true }),
     finishLongshot: (dataUrl: string): Promise<void> => ipcRenderer.invoke('capture:finish-longshot', { dataUrl }),
     /** 取消长截图 */
     cancelLongshot: (): Promise<void> => ipcRenderer.invoke('capture:cancel-longshot'),
-    /** 图片字节落盘：dir 给定直写，否则弹另存对话框 */
-    saveFile: (payload: { bytes: Uint8Array; ext?: string; dir?: string; defaultName?: string }): Promise<SaveFileResult> =>
-      ipcRenderer.invoke('capture:save-file', payload),
+    /** 当前光标位置（遮罩页坐标）：遮罩刚出现、鼠标未动时即可高亮光标下的窗口 */
+    cursor: (): Promise<CapturePoint | null> => ipcRenderer.invoke('capture:cursor'),
+    /** 遮罩所覆盖显示器的屏幕位置、尺寸与缩放（贴图落回截图位置、dp 换算用） */
+    display: (): Promise<{ x: number; y: number; width: number; height: number; scaleFactor: number } | null> =>
+      ipcRenderer.invoke('capture:display'),
+    /** 界面自动识别：光标下窗口/界面元素的矩形链（由内向外）；系统不支持或已关闭时返回 null */
+    detectAt: (point: CapturePoint): Promise<CaptureDetectResult | null> => ipcRenderer.invoke('capture:detect-at', point),
+    /** 光标像素级微移（WASD），返回新位置 */
+    warpCursor: (delta: CapturePoint): Promise<CapturePoint | null> => ipcRenderer.invoke('capture:warp-cursor', delta),
+    /** 「保存」对话框：选位置与格式（png/jpg/webp）；取消返回 null，之后按格式编码经 saveFile 的 filePath 直写 */
+    saveDialog: (payload: { defaultName?: string; formats?: string[] }): Promise<{ filePath: string; format: string } | null> =>
+      ipcRenderer.invoke('capture:save-dialog', payload),
+    /** 图片字节落盘：filePath（对话框确认过的路径）或 dir 给定直写，否则弹另存对话框 */
+    saveFile: (payload: {
+      bytes: Uint8Array
+      ext?: string
+      dir?: string
+      defaultName?: string
+      filePath?: string
+    }): Promise<SaveFileResult> => ipcRenderer.invoke('capture:save-file', payload),
     /** 系统对话框选择目录 */
     chooseDir: (): Promise<{ dir: string } | null> => ipcRenderer.invoke('capture:choose-dir')
   },
-  /** 截图贴图：把图片钉成无边框置顶悬浮窗（窗口由主进程管理，会话内有效） */
+  /** 截图贴图：把图片、文字或颜色钉成置顶悬浮窗（窗口由主进程管理，画面与交互在插件贴图页） */
   pin: {
     /** 创建贴图窗（尺寸超屏自动等比缩小），返回贴图 id */
     show: (payload: PinShowPayload): Promise<{ id: string; width: number; height: number }> =>
       ipcRenderer.invoke('pin:show', payload),
-    /** 读取贴图内容（贴图页加载时取 dataUrl） */
-    get: (id: string): Promise<{ dataUrl: string } | null> => ipcRenderer.invoke('pin:get', id),
+    /** 读取贴图内容（贴图页加载时取 dataUrl / meta） */
+    get: (id: string): Promise<{ dataUrl: string | null; meta: PinMeta | null } | null> => ipcRenderer.invoke('pin:get', id),
     /** 读取贴图窗当前边界（贴图页手动拖动用） */
     getBounds: (id: string): Promise<Electron.Rectangle | null> => ipcRenderer.invoke('pin:get-bounds', id),
     /** 调整贴图窗位置与尺寸（滚轮缩放时由贴图页调用） */
     setBounds: (payload: { id: string; x?: number; y?: number; width?: number; height?: number }): Promise<Electron.Rectangle | null> =>
       ipcRenderer.invoke('pin:set-bounds', payload),
-    /** 复制贴图到系统剪贴板 */
+    /** 不透明度（0.1–1） */
+    setOpacity: (id: string, opacity: number): Promise<number | null> => ipcRenderer.invoke('pin:set-opacity', { id, opacity }),
+    /** 鼠标穿透：点击落到下方窗口（贴图页仍收到 mousemove 以显示退出入口） */
+    setIgnoreMouse: (id: string, ignore: boolean): Promise<boolean | null> =>
+      ipcRenderer.invoke('pin:set-ignore-mouse', { id, ignore }),
+    /** 窗口置顶开关 */
+    setAlwaysOnTop: (id: string, on: boolean): Promise<boolean | null> => ipcRenderer.invoke('pin:set-always-on-top', { id, on }),
+    /** 隐藏/显示全部贴图（隐藏的贴图仍保持未关闭） */
+    setAllVisible: (visible: boolean): Promise<number> => ipcRenderer.invoke('pin:set-all-visible', { visible }),
+    /** 恢复最近关闭的贴图（回到关闭前的位置与不透明度）；没有可恢复的返回 null */
+    restoreLast: (): Promise<{ id: string } | null> => ipcRenderer.invoke('pin:restore-last'),
+    /** 把剪贴板里的图片 / 文件 / 文字贴到屏幕上；剪贴板没有可贴内容返回 null */
+    fromClipboard: (payload: { pluginId: string; page: string }): Promise<{ id: string } | null> =>
+      ipcRenderer.invoke('pin:from-clipboard', payload),
+    /** 原生右键菜单（系统绘制，不受贴图窗口大小限制）；返回被点选的菜单项 id */
+    menu: (payload: {
+      id: string
+      items: { id?: string; label?: string; type?: 'separator' | 'checkbox' | 'normal'; checked?: boolean }[]
+    }): Promise<string | null> => ipcRenderer.invoke('pin:menu', payload),
+    /** 文件贴图：打开 / 在资源管理器中定位 / 复制路径 */
+    shell: (payload: { id: string; action: 'open' | 'reveal' | 'copy-path'; path?: string }): Promise<{ ok: boolean; message?: string }> =>
+      ipcRenderer.invoke('pin:shell', payload),
+    /** 复制贴图原图到系统剪贴板 */
     copy: (id: string): Promise<{ ok: boolean; message?: string }> => ipcRenderer.invoke('pin:copy', id),
     close: (id: string): Promise<void> => ipcRenderer.invoke('pin:close', id),
     closeAll: (): Promise<void> => ipcRenderer.invoke('pin:close-all'),
-    list: (): Promise<{ id: string; bounds: Electron.Rectangle }[]> => ipcRenderer.invoke('pin:list')
+    list: (): Promise<{ id: string; bounds: Electron.Rectangle; meta: PinMeta | null }[]> => ipcRenderer.invoke('pin:list')
   },
-  /** 插件全局快捷键（系统级，主窗不聚焦也可触发；触发动作由主进程直接执行） */
+  /** 插件全局动作（系统级，主窗不聚焦也可触发；accelerator 留空则只有托盘菜单入口） */
   shortcuts: {
-    /** 注册快捷键（每插件至多一条，重复注册覆盖；同键被其他插件注册时后注册者抢占） */
-    register: (
-      payload: { pluginId: string; action: 'capture-region'; accelerator: string }
-    ): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('shortcuts:register', payload),
-    /** 注销插件注册的全部快捷键 */
-    unregister: (pluginId: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('shortcuts:unregister', pluginId),
+    /** 注册动作：同一插件的同一动作重复注册即覆盖；同键被其它动作占用时后注册者抢占 */
+    register: (payload: {
+      pluginId: string
+      action: ShortcutAction
+      accelerator?: string
+      /** 贴图页路径（pin-clipboard 动作用） */
+      page?: string
+    }): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('shortcuts:register', payload),
+    /** 注销：传插件 id 字符串 = 该插件全部动作；传对象可只注销一个动作 */
+    unregister: (payload: string | { pluginId: string; action?: ShortcutAction }): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke('shortcuts:unregister', payload),
     /** 当前已注册清单 */
-    list: (): Promise<{ pluginId: string; action: string; accelerator: string }[]> =>
-      ipcRenderer.invoke('shortcuts:list')
+    list: (): Promise<ShortcutEntry[]> => ipcRenderer.invoke('shortcuts:list')
   }
 }
 

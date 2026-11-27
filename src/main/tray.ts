@@ -6,8 +6,10 @@
 import { app, Menu, nativeImage, Tray, type BrowserWindow } from 'electron'
 import path from 'node:path'
 import { showAbout, showMainWindow } from './menu'
+import { listTrayActions, setShortcutChangeHook } from './shortcuts'
 
 let tray: Tray | null = null
+let refreshMenu: (() => void) | null = null
 
 export function resolveIconsDir(): string {
   if (app.isPackaged) return path.join(process.resourcesPath, 'icons')
@@ -46,16 +48,19 @@ function quickCreateNote(win: BrowserWindow | null): void {
   win.webContents.send('notes:quick-create')
 }
 
-/** 重建托盘菜单（窗口 show/hide 与自启切换时调用，保证文案与勾选态最新） */
+/** 重建托盘菜单（窗口 show/hide、自启切换、插件动作增减时调用，保证文案与勾选态最新） */
 export function updateTrayMenu(getWindow: () => BrowserWindow | null): void {
   if (!tray) return
   const win = getWindow()
+  // 截图类插件注册的动作入口（PixPin 托盘菜单里的「截图」「贴图」）
+  const capture: Electron.MenuItemConstructorOptions[] = listTrayActions().map((a) => ({ label: a.label, click: a.run }))
   const menu = Menu.buildFromTemplate([
     {
       label: isWindowUp(win) ? '隐藏主窗口' : '显示主窗口',
       click: () => toggleMainWindow(getWindow())
     },
     { label: '新建笔记', click: () => quickCreateNote(getWindow()) },
+    ...(capture.length ? [{ type: 'separator' as const }, ...capture] : []),
     { type: 'separator' },
     {
       label: '开机自启',
@@ -76,6 +81,9 @@ export function createTray(getWindow: () => BrowserWindow | null): void {
   tray = new Tray(loadTrayIcon())
   tray.setToolTip('AtoZ')
   updateTrayMenu(getWindow)
+  // 插件注册/注销截图类动作后，托盘菜单跟着增减入口
+  refreshMenu = () => updateTrayMenu(getWindow)
+  setShortcutChangeHook(() => refreshMenu?.())
   console.log(`[main] 托盘已创建，图标目录: ${resolveIconsDir()}`)
 
   // 仅 Windows 左键单击 toggle 窗口；mac 弹菜单依赖 setContextMenu；linux 无 click 事件
@@ -85,6 +93,8 @@ export function createTray(getWindow: () => BrowserWindow | null): void {
 }
 
 export function destroyTray(): void {
+  refreshMenu = null
+  setShortcutChangeHook(null)
   if (tray) {
     tray.destroy()
     tray = null

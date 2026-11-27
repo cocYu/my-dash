@@ -9,15 +9,18 @@
 // 长截图流程：
 //   1. 遮罩页把选区与首帧交给 capture:start-longshot：遮罩退场 → 建内容保护的浮动控制条小窗（不抢焦点）
 //   2. 控制条页 capture:longshot-frame 逐帧整屏快照（自行按选区裁剪）→ 渲染层拼接（行哈希重叠对齐）
-//   3. 自动模式经 capture:send-key 向前置目标应用发翻页键（macOS osascript，需辅助功能权限）
+//   3. 自动模式经 capture:send-key（macOS 翻页键）或 capture:send-wheel（Windows 模拟滚轮）滚动目标应用
 //   4. capture:finish-longshot 携带拼接结果：关控制条、推回主窗
-import { BrowserWindow, app, clipboard, ClipboardItem, dialog, desktopCapturer, ipcMain, screen } from 'electron'
-import type { CaptureAppearance } from '../types/capture'
+// 界面自动识别（PixPin 式自动选区，Windows）：遮罩页用 capture:cursor 取起始光标位置，
+// capture:detect-at 查询光标下窗口/界面元素矩形链，capture:warp-cursor 做 WASD 像素级微移。
+import { BrowserWindow, app, clipboard, ClipboardItem, dialog, desktopCapturer, globalShortcut, ipcMain, screen } from 'electron'
+import type { CaptureAppearance, CaptureDetectResult, CapturePoint, CaptureRect, LongshotKey } from '../types/capture'
 import { Blob } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
+import { uiDetect, type DetectRect } from './ui-detect'
 
 const execFileAsync = promisify(execFile)
 
@@ -29,6 +32,40 @@ export interface CaptureSourceInfo {
   type: 'screen' | 'window'
   thumbnail: string
   appIcon?: string
+}
+
+/** 显示器本地逻辑坐标（遮罩页坐标）的矩形；类型见 types/capture.ts，主进程与渲染层共用 */
+type LocalRect = CaptureRect
+type LocalPoint = CapturePoint
+
+/** 另存为对话框可选的图片格式 */
+const SAVE_FORMATS = [
+  { id: 'png', name: 'PNG 图片', ext: 'png' },
+  { id: 'jpg', name: 'JPEG 图片', ext: 'jpg' },
+  { id: 'webp', name: 'WebP 图片', ext: 'webp' }
+]
+
+/** 当前捕获显示器；未在截图流程中时取主显示器 */
+const activeDisplay = (): Electron.Display => captureDisplay ?? screen.getPrimaryDisplay()
+
+/** 物理像素矩形 → 显示器本地 DIP：起点向下取整、终点向上取整，保证盖住全部像素；裁到显示器内 */
+function toLocalRect(r: DetectRect, display: Electron.Display): LocalRect | null {
+  const scale = screen.getPrimaryDisplay().scaleFactor
+  const o = display.bounds
+  const W = display.size.width
+  const H = display.size.height
+  const L = Math.max(0, Math.floor(r.x / scale) - o.x)
+  const T = Math.max(0, Math.floor(r.y / scale) - o.y)
+  const R = Math.min(W, Math.ceil((r.x + r.w) / scale) - o.x)
+  const B = Math.min(H, Math.ceil((r.y + r.h) / scale) - o.y)
+  return R - L >= 2 && B - T >= 2 ? { x: L, y: T, w: R - L, h: B - T } : null
+}
+
+/** 对话框的属主窗口：截图流程中用遮罩窗（它置顶，否则对话框可能被压在下面），其次可见的主窗 */
+function dialogParent(): BrowserWindow | null {
+  if (overlayWindow && !overlayWindow.isDestroyed()) return overlayWindow
+  const main = getMainWindow()
+  return main && main.isVisible() && !main.isDestroyed() ? main : null
 }
 
 const displayBySource = new Map<string, string>()
@@ -165,6 +202,8 @@ export async function beginRegionCapture(pluginId: string, page = 'overlay.html'
   if (!safe) throw new Error('非法遮罩页路径')
   if (starting || overlayWindow || longshotBarWindow) throw new Error('已有截图进行中')
   starting = true
+  // 界面识别助手冷启动约 1.2s：趁隐藏主窗、等待快照的间隙预热，遮罩页出现后即可自动选区
+  if (uiDetect.supported) void uiDetect.warmup().catch(() => {})
   captureDisplay = screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
   const main = getMainWindow()
   mainWasVisible = !!main?.isVisible()
@@ -198,8 +237,9 @@ function showLongshotBar(pluginId: string, page: string): void {
   longshotBarWindow = null
   if (old && !old.isDestroyed()) old.destroy()
   const display = captureDisplay ?? screen.getPrimaryDisplay()
-  const width = 560
-  const height = 84
+  // 控制条尺寸须与插件 longshot-bar.css 的窗口尺寸一致（左侧拼接预览 + 右侧操作区）
+  const width = 470
+  const height = 236
   const wa = display.workArea
   const center = wa.x + Math.round((wa.width - width) / 2)
   const bottom = wa.y + Math.max(0, wa.height - height - 8)
@@ -247,6 +287,7 @@ function showLongshotBar(pluginId: string, page: string): void {
 function closeLongshotBar(): void {
   const win = longshotBarWindow
   longshotBarWindow = null
+  unregisterLongshotKeys()
   longshotAppearance = undefined
   longshotPixels = null
   longshotRect = null
@@ -254,20 +295,57 @@ function closeLongshotBar(): void {
   if (win && !win.isDestroyed()) win.destroy()
 }
 
-/** 图片字节落盘：dir 给定直写，否则弹另存对话框（取消返回 saved:false） */
+/** 长截图期间临时占用的全局按键 → 控制条页收到的动作名（对齐 PixPin 长截图快捷键） */
+const LONGSHOT_KEYS: [accelerator: string, action: LongshotKey][] = [
+  ['A', 'auto'],
+  ['J', 'cropTop'],
+  ['K', 'cropBottom'],
+  ['L', 'startStop'],
+  ['E', 'edit'],
+  ['Escape', 'cancel'],
+  ['CommandOrControl+C', 'copy'],
+  ['CommandOrControl+T', 'pin'],
+  ['CommandOrControl+S', 'save'],
+  ['CommandOrControl+Shift+S', 'quickSave'],
+  ['Shift+C', 'ocr']
+]
+const longshotKeysRegistered: string[] = []
+
+/** 控制条不抢焦点（翻页/滚动要落到目标应用），所以它的快捷键由主进程临时注册为全局按键再转发 */
+function registerLongshotKeys(): void {
+  for (const [accelerator, action] of LONGSHOT_KEYS) {
+    // 已被其他应用或本应用其它热键占用则跳过，控制条按钮仍可用
+    if (globalShortcut.register(accelerator, () => longshotBarWindow?.webContents.send('capture:longshot-key', action))) {
+      longshotKeysRegistered.push(accelerator)
+    }
+  }
+}
+
+function unregisterLongshotKeys(): void {
+  for (const accelerator of longshotKeysRegistered) globalShortcut.unregister(accelerator)
+  longshotKeysRegistered.length = 0
+}
+
+/** 图片字节落盘：filePath 给定直写（已由对话框确认），dir 给定直写，否则弹另存对话框（取消返回 saved:false） */
 async function saveImageFile(payload: {
   bytes: Uint8Array
   ext?: string
   dir?: string
   defaultName?: string
+  filePath?: string
 }): Promise<{ saved: boolean; filePath?: string }> {
   const ext = payload.ext && /^\.[A-Za-z0-9]{1,6}$/.test(payload.ext) ? payload.ext : '.png'
   const safeName = (payload.defaultName ?? `Screenshot_${stamp()}${ext}`).replace(/[\\/:*?"<>|]/g, '_')
+  const bytes = Buffer.from(payload.bytes)
+  if (typeof payload.filePath === 'string' && path.isAbsolute(payload.filePath)) {
+    fs.mkdirSync(path.dirname(payload.filePath), { recursive: true })
+    fs.writeFileSync(payload.filePath, bytes)
+    return { saved: true, filePath: payload.filePath }
+  }
   if (payload.dir) {
     const dir = payload.dir
     fs.mkdirSync(dir, { recursive: true })
     const parsed = path.parse(safeName)
-    const bytes = Buffer.from(payload.bytes)
     for (let n = 0; ; n++) {
       const filePath = path.join(dir, n ? `${parsed.name} (${n})${parsed.ext}` : safeName)
       try {
@@ -276,15 +354,14 @@ async function saveImageFile(payload: {
       } catch (err) { if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err }
     }
   }
-  // 主窗隐藏（截图流程中）时不用它做 parent，避免对话框不前置
-  const main = getMainWindow()
-  const parent = main && main.isVisible() ? main : null
+  const parent = dialogParent()
   const r = parent
     ? await dialog.showSaveDialog(parent, { defaultPath: safeName })
     : await dialog.showSaveDialog({ defaultPath: safeName })
   if (r.canceled || !r.filePath) return { saved: false }
-  const filePath = r.filePath.toLowerCase().endsWith(ext) ? r.filePath : `${r.filePath}${ext}`
-  fs.writeFileSync(filePath, Buffer.from(payload.bytes))
+  // 已带图片扩展名（含用户手输的其它格式）就不再追加
+  const filePath = /\.(png|jpe?g|webp|bmp|gif)$/i.test(r.filePath) ? r.filePath : `${r.filePath}${ext}`
+  fs.writeFileSync(filePath, bytes)
   return { saved: true, filePath }
 }
 
@@ -398,18 +475,66 @@ export function registerCaptureIpc(getter: () => BrowserWindow | null): void {
     }
   )
 
+  // 遮罩页取消
   ipcMain.handle('capture:cancel-region', (e) => {
     if (overlayWindow?.webContents !== e.sender) return
     closeOverlay()
     overlayImage = null
   })
 
+  // 遮罩页取所覆盖显示器的屏幕信息（位置、尺寸、缩放）：贴图落回截图位置、dp 单位换算用
+  ipcMain.handle('capture:display', (e): { x: number; y: number; width: number; height: number; scaleFactor: number } | null => {
+    if (overlayWindow?.webContents !== e.sender) return null
+    const d = activeDisplay()
+    return { x: d.bounds.x, y: d.bounds.y, width: d.size.width, height: d.size.height, scaleFactor: d.scaleFactor }
+  })
+
+  // ---- 界面自动识别（PixPin 式自动选区） ----
+
+  // 遮罩页取当前光标位置（显示器本地 DIP）：遮罩刚出现、鼠标还没动时就能高亮光标下的窗口
+  ipcMain.handle('capture:cursor', (e): LocalPoint | null => {
+    if (overlayWindow?.webContents !== e.sender) return null
+    const p = screen.getCursorScreenPoint()
+    const o = activeDisplay().bounds
+    return { x: p.x - o.x, y: p.y - o.y }
+  })
+
+  // 光标下的窗口/界面元素矩形链（由内向外；末项即窗口）。非 Windows、助手不可用或被关闭时返回 null
+  ipcMain.handle('capture:detect-at', async (e, payload: { x: number; y: number }): Promise<CaptureDetectResult | null> => {
+    if (overlayWindow?.webContents !== e.sender) return null
+    const x = payload?.x
+    const y = payload?.y
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+    const display = activeDisplay()
+    // Chromium 的 DIP 坐标系以主显示器缩放为基准：物理像素 = DIP × 主屏缩放
+    const scale = screen.getPrimaryDisplay().scaleFactor
+    const res = await uiDetect.query((display.bounds.x + x) * scale, (display.bounds.y + y) * scale, process.pid)
+    if (!res) return null
+    const chain = res.chain.map((r) => toLocalRect(r, display)).filter((r): r is LocalRect => !!r)
+    const win = toLocalRect(res.window, display)
+    return chain.length && win ? { chain, window: win } : null
+  })
+
+  // 光标像素级微移（WASD），返回新位置
+  ipcMain.handle('capture:warp-cursor', async (e, payload: { dx: number; dy: number }): Promise<LocalPoint | null> => {
+    if (overlayWindow?.webContents !== e.sender) return null
+    const dx = Math.round(payload?.dx)
+    const dy = Math.round(payload?.dy)
+    if (!(dx || dy) || Math.abs(dx) > 50 || Math.abs(dy) > 50) return null
+    const scale = screen.getPrimaryDisplay().scaleFactor
+    const moved = await uiDetect.moveCursor(dx * scale, dy * scale)
+    if (!moved) return null
+    const p = screen.getCursorScreenPoint()
+    const o = activeDisplay().bounds
+    return { x: p.x - o.x, y: p.y - o.y }
+  })
+
   // ---- 选区长截图 ----
 
-  // 遮罩页交棒：选区 + 首帧入库（内存），遮罩退场，建控制条窗
+  // 遮罩页交棒：选区 + 首帧入库（内存），遮罩退场，建控制条窗；hotkeys=false 时不占用全局按键（PixPin「响应快捷键」）
   ipcMain.handle(
     'capture:start-longshot',
-    (e, payload: { pluginId: string; barPage?: string; rect: Region; pixelRect?: Region; appearance?: CaptureAppearance; firstFrame: string }) => {
+    (e, payload: { pluginId: string; barPage?: string; rect: Region; pixelRect?: Region; appearance?: CaptureAppearance; firstFrame: string; hotkeys?: boolean }) => {
       if (overlayWindow?.webContents !== e.sender) throw new Error('没有活动选区')
       const { pluginId, rect, firstFrame } = payload ?? {}
       if (typeof pluginId !== 'string' || !PLUGIN_ID_RE.test(pluginId)) throw new Error('非法插件标识')
@@ -437,6 +562,7 @@ export function registerCaptureIpc(getter: () => BrowserWindow | null): void {
         : undefined
       longshotFirstFrame = firstFrame
       showLongshotBar(pluginId, safe)
+      if (payload.hotkeys !== false) registerLongshotKeys()
       const win = overlayWindow
       overlayWindow = null
       overlayImage = null
@@ -457,17 +583,28 @@ export function registerCaptureIpc(getter: () => BrowserWindow | null): void {
     }
   })
 
-  // 控制条页逐帧整屏快照（控制条窗内容保护，不会进画面）
-  ipcMain.handle('capture:longshot-frame', async (e): Promise<{ dataUrl: string; dpr: number } | null> => {
+  // 控制条页逐帧整屏快照（控制条窗内容保护，不会进画面）；附带光标位置供自动滚动判断是否在选区内
+  ipcMain.handle('capture:longshot-frame', async (e): Promise<{ dataUrl: string; dpr: number; cursor: LocalPoint } | null> => {
     if (!longshotBarWindow || longshotBarWindow.isDestroyed() || longshotBarWindow.webContents !== e.sender) return null
     const bar = longshotBarWindow
-    const display = captureDisplay ?? screen.getPrimaryDisplay()
+    const display = activeDisplay()
     const mustHide = coversLongshot(bar.getBounds(), display)
     try {
       if (mustHide) { bar.hide(); await new Promise(r => setTimeout(r, 100)) }
       if (bar !== longshotBarWindow) return null
-      return { dataUrl: await snapshotSessionScreen(), dpr: (captureDisplay ?? screen.getPrimaryDisplay()).scaleFactor }
+      const dataUrl = await snapshotSessionScreen()
+      const p = screen.getCursorScreenPoint()
+      const o = display.bounds
+      return { dataUrl, dpr: display.scaleFactor, cursor: { x: p.x - o.x, y: p.y - o.y } }
     } finally { if (mustHide && bar === longshotBarWindow && !bar.isDestroyed()) bar.showInactive() }
+  })
+
+  // Windows 自动滚动：向光标下的窗口发送滚轮事件（delta 为格数，负数向下/向左）
+  ipcMain.handle('capture:send-wheel', async (e, payload: { delta: number; horizontal?: boolean }): Promise<{ ok: boolean }> => {
+    if (longshotBarWindow?.webContents !== e.sender) return { ok: false }
+    const delta = Math.round(payload?.delta)
+    if (!delta || Math.abs(delta) > 20) return { ok: false }
+    return { ok: await uiDetect.wheel(delta, payload?.horizontal === true) }
   })
 
   // 自动翻页：向前置目标应用发翻页键（macOS；前置是本应用时拒绝，提示先点目标窗口）
@@ -523,11 +660,33 @@ export function registerCaptureIpc(getter: () => BrowserWindow | null): void {
 
   ipcMain.handle('capture:save-file', (_e, payload) => saveImageFile(payload))
 
+  // 「保存」对话框（对齐 PixPin：选位置和格式）。返回所选路径与格式，由调用方按格式编码后经 save-file 的 filePath 直写
+  ipcMain.handle(
+    'capture:save-dialog',
+    async (_e, payload: { defaultName?: string; formats?: string[] }): Promise<{ filePath: string; format: string } | null> => {
+      const formats = SAVE_FORMATS.filter((f) => !Array.isArray(payload?.formats) || payload.formats.includes(f.id))
+      if (!formats.length) return null
+      const base = (typeof payload?.defaultName === 'string' && payload.defaultName ? payload.defaultName : `Screenshot_${stamp()}`)
+        .replace(/[\\/:*?"<>|]/g, '_')
+        .replace(/\.[A-Za-z0-9]{1,6}$/, '')
+      const options: Electron.SaveDialogOptions = {
+        defaultPath: `${base}.${formats[0].ext}`,
+        filters: formats.map((f) => ({ name: f.name, extensions: [f.ext] })),
+        properties: ['createDirectory', 'showOverwriteConfirmation']
+      }
+      const parent = dialogParent()
+      const r = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options)
+      if (r.canceled || !r.filePath) return null
+      const ext = path.extname(r.filePath).slice(1).toLowerCase()
+      const format = formats.find((f) => f.ext === ext || (f.id === 'jpg' && ext === 'jpeg')) ?? formats[0]
+      return { filePath: r.filePath, format: format.id }
+    }
+  )
+
   ipcMain.handle('capture:choose-dir', async (): Promise<{ dir: string } | null> => {
-    const main = getMainWindow()
-    const r = main
-      ? await dialog.showOpenDialog(main, { properties: ['openDirectory', 'createDirectory'] })
-      : await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] })
+    const parent = dialogParent()
+    const options: Electron.OpenDialogOptions = { properties: ['openDirectory', 'createDirectory'] }
+    const r = parent ? await dialog.showOpenDialog(parent, options) : await dialog.showOpenDialog(options)
     if (r.canceled || r.filePaths.length === 0) return null
     return { dir: r.filePaths[0] }
   })

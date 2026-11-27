@@ -23,6 +23,7 @@ import { runNotifyCheck, startNotifyScheduler, type NotifyContext } from './noti
 import * as cloud from './sync/cloud'
 import { readConfig, writeConfig } from './sync/config'
 import { startScheduler } from './sync/scheduler'
+import { uiDetect } from './ui-detect'
 import { getHistory, listRemoteBackups, restoreFromRecord, runSync, type SyncContext } from './sync/service'
 // 副作用导入：plugin:// 协议特权声明必须在 app ready 前执行
 import './protocol-scheme'
@@ -70,6 +71,7 @@ if (!gotLock) {
   app.on('will-quit', () => {
     releaseAllShortcuts()
     destroyTray()
+    uiDetect.kill()
     stopBackend()
   })
 }
